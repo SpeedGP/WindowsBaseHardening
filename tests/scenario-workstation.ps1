@@ -74,3 +74,13 @@ Add-FakeFile 'C:\Windows\Prefetch\FIREFOX.EXE-ABCDEF12.pf' -Written $now.AddHour
 $global:Events = @(
     [pscustomobject]@{ LogName = 'Security'; Id = 4624; TimeCreated = $now.AddDays(-40); NtlmV1 = $false; Message = ''; Properties = @() },
     [pscustomobject]@{ LogName = 'Windows PowerShell'; Id = 400; TimeCreated = $now.AddDays(-60); Message = "EngineVersion=5.1`r`nHostApplication=powershell.exe"; Properties = @() })
+# --- second data set: Access engine, Python, Edge, remote tools
+Add-Sw $U32 '{90140000-00D1-0409-0000-0000000FF1CE}' 'Microsoft Access database engine 2010 (English)' '14.0.7015.1000' 'MsiExec.exe /X{90140000-00D1-0409-0000-0000000FF1CE}' -Msi
+Add-Sw $U '{FFFFFFFF-0000-0000-0000-000000000311}' 'Python 3.11.4 (64-bit)' '3.11.4150.0' '"C:\ProgramData\Package Cache\{py311}\python-3.11.4-amd64.exe"  /uninstall' '"C:\ProgramData\Package Cache\{py311}\python-3.11.4-amd64.exe" /uninstall /quiet' -Date $now.AddDays(-500).ToString('yyyyMMdd')
+Add-FakeFile 'C:\ProgramData\Package Cache\{py311}\python-3.11.4-amd64.exe'
+Set-FakeReg "$U\{EEEEEEEE-0000-0000-0000-000000000002}" 'InstallDate' $now.AddDays(-500).ToString('yyyyMMdd') 'String'
+Add-Sw $U32 '{ABABABAB-0000-0000-0000-000000000001}' 'Splashtop Streamer' '3.7.2.0' 'MsiExec.exe /X{ABABABAB-0000-0000-0000-000000000001}' -Msi
+Set-FakeReg "$U32\{ABABABAB-0000-0000-0000-000000000001}" 'Publisher' 'Splashtop Inc.' 'String'
+Add-Sw $U '{ABABABAB-0000-0000-0000-000000000002}' 'ScreenConnect Client (0123456789abcdef)' '23.9.8' 'MsiExec.exe /X{ABABABAB-0000-0000-0000-000000000002}' -Msi
+Add-Sw $U32 'Microsoft Edge' 'Microsoft Edge' '150.0.1' '"C:\Program Files (x86)\Microsoft\Edge\Application\150.0.1\Installer\setup.exe" --uninstall --system-level'
+Add-FakeFile 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' -Written $now.AddDays(-100)

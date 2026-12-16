@@ -7,11 +7,12 @@
 
 .DESCRIPTION
     Items
-        Protocols   LLMNR MDNS NBTNS NTLMV1 PS2 SMBSIGNING SMB1CLIENT SMB1SERVER TLS12 TLS10 TLS11 WDIGEST
+        Protocols   LLMNR MDNS NBTNS NTLMV1 PS2 SMBSIGNING SMB1CLIENT SMB1SERVER TLS12 TLS10 TLS11 SWEET32 WDIGEST
         Registry    WINVERIFYTRUST SPECULATIVE UNQUOTEDPATHS
         Runtimes    DOTNET (end-of-life / stale .NET runtimes) VCREDIST (VC++ 2005-2013) SQLNCLI (SQL Native Client)
+                    ACCESSENGINE (Access Database Engine 2007 / 2010)
         Apps        APP-<ID> for every catalogued application that is installed (APP-CHROME, APP-FIREFOX, APP-ZOOM ...),
-                    TEAMSCLASSIC, STOREAPPS
+                    TEAMSCLASSIC, STOREAPPS, REMOTETOOLS (remote-access / RMM agents; see -SanctionedRemoteTools)
         Manual      OSPATCH FIRMWARE EVENTLOGCRASHER (reported, never changed by this script)
     Groups usable in -Include / -Exclude / -Plan: PROTOCOLS REGISTRY RUNTIMES APPS MANUAL ALL. Wildcards work (APP-*).
 
@@ -80,6 +81,8 @@ param(
     [string]$Plan,                                      # "*=ITEM,GROUP;HOST*=-ITEM,ITEM!;HOST2=NONE" (Remediate only)
     [switch]$RemoveUnusedApps,                          # Remediate: uninstall catalogued apps with no use in -UnusedAppDays (needs MaxTier >= 2 or a plan entry)
     [switch]$RemoveBloat,                               # Remediate: also uninstall catalogued OEM utilities / trialware
+    [string[]]$SanctionedRemoteTools,                   # name fragments of the remote-access / RMM tools that belong here (e.g. Splashtop,Datto); everything else is flagged
+    [switch]$RemoveRemoteTools,                         # Remediate: uninstall remote-access / RMM tools that are not sanctioned (needs -SanctionedRemoteTools)
     [ValidateRange(30, 3650)][int]$UnusedAppDays = 180, # "never opened" threshold
     [ValidateRange(14, 3650)][int]$StaleAppDays = 60,   # an evergreen app / runtime whose binaries are older than this is treated as outdated
     [ValidateRange(14, 3650)][int]$PatchAgeDays = 45,   # OSPATCH: days since the last Windows update before it is reported
@@ -103,7 +106,7 @@ param(
 $script:EnvParamNotes = @()
 $envParamTypes = @{
     Mode = 'string'; MaxTier = 'int'; Include = 'array'; Exclude = 'array'; Force = 'switch'; OnlyDevice = 'array'; SkipDevice = 'array'
-    OnlyUser = 'array'; Plan = 'string'; RemoveUnusedApps = 'switch'; RemoveBloat = 'switch'; UnusedAppDays = 'int'; StaleAppDays = 'int'
+    OnlyUser = 'array'; Plan = 'string'; RemoveUnusedApps = 'switch'; RemoveBloat = 'switch'; SanctionedRemoteTools = 'array'; RemoveRemoteTools = 'switch'; UnusedAppDays = 'int'; StaleAppDays = 'int'
     PatchAgeDays = 'int'; LookbackDays = 'int'; MinDataDays = 'int'; AuditDays = 'int'; ReportPath = 'string'; StateKey = 'string'
     IgnoreSourceIPs = 'array'; CollectTo = 'string'; DattoUdf = 'int'; UsageToStdErr = 'switch'; NoSampler = 'switch'; SampleMinutes = 'int'
     SystemLogMB = 'int'; StrictExit = 'switch'
@@ -136,7 +139,7 @@ foreach ($pName in @($envParamTypes.Keys)) {
     }
 }
 # "-Include A,B" arrives as the single string "A,B" when started with powershell.exe -File; normalise every list parameter
-foreach ($pName in 'Include', 'Exclude', 'IgnoreSourceIPs', 'OnlyDevice', 'SkipDevice', 'OnlyUser') {
+foreach ($pName in 'Include', 'Exclude', 'IgnoreSourceIPs', 'OnlyDevice', 'SkipDevice', 'OnlyUser', 'SanctionedRemoteTools') {
     $v = Get-Variable -Name $pName -ValueOnly
     if ($null -ne $v) { Set-Variable -Name $pName -Value ([string[]]@($v | ForEach-Object { "$_" -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) }
 }
@@ -184,10 +187,10 @@ $LanSrvKey    = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters
 $LanWksKey    = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters'
 $NetBTIfKey   = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
 $ItemGroups   = @{
-    PROTOCOLS = @('LLMNR', 'MDNS', 'NBTNS', 'NTLMV1', 'PS2', 'SMBSIGNING', 'SMB1CLIENT', 'SMB1SERVER', 'TLS12', 'TLS10', 'TLS11', 'WDIGEST')
+    PROTOCOLS = @('LLMNR', 'MDNS', 'NBTNS', 'NTLMV1', 'PS2', 'SMBSIGNING', 'SMB1CLIENT', 'SMB1SERVER', 'TLS12', 'TLS10', 'TLS11', 'SWEET32', 'WDIGEST')
     REGISTRY  = @('WINVERIFYTRUST', 'SPECULATIVE', 'UNQUOTEDPATHS')
-    RUNTIMES  = @('DOTNET', 'VCREDIST', 'SQLNCLI')
-    APPS      = @('APP-*', 'TEAMSCLASSIC', 'STOREAPPS')
+    RUNTIMES  = @('DOTNET', 'VCREDIST', 'SQLNCLI', 'ACCESSENGINE')
+    APPS      = @('APP-*', 'TEAMSCLASSIC', 'STOREAPPS', 'REMOTETOOLS')
     MANUAL    = @('OSPATCH', 'FIRMWARE', 'EVENTLOGCRASHER')
     ALL       = @('*')
 }
@@ -530,11 +533,23 @@ $AppCatalog = @(
     @{ Id = 'DELLCOMMAND'; Name = 'Dell Command | Update'; Match = '^Dell Command \| Update'; Policy = 'Update'; MaxAge = 365; Winget = 'Dell.CommandUpdate.Universal'; Procs = @('DellCommandUpdate', 'dcu-cli')
        Exe = @('%ProgramFiles%\Dell\CommandUpdate\dcu-cli.exe', '%ProgramFiles(x86)%\Dell\CommandUpdate\dcu-cli.exe') }
     @{ Id = 'SNAGIT'; Name = 'Snagit'; Match = '^Snagit'; Policy = 'RemoveIfUnused'; MaxAge = 0; Procs = @('Snagit32', 'SnagitEditor', 'SnagitCapture', 'Snagit'); Note = 'licensed per major version; an update is a purchase' }
-    @{ Id = 'JAVA'; Name = 'Java runtime / JDK'; Match = '^(Eclipse Temurin|AdoptOpenJDK|OpenJDK|Amazon Corretto|Azul Zulu|Java\(TM\)|Java \d|Java SE)'; Policy = 'Report'; MaxAge = 0; Procs = @('java', 'javaw'); Note = 'usually a dependency of another application: update to the newest build of the same major version, or remove when java/javaw was never seen running' }
-    @{ Id = 'PYTHON'; Name = 'Python'; Match = '^Python \d\.\d+\.\d+ \((32|64)-bit\)$'; Policy = 'Report'; MaxAge = 0; Procs = @('python', 'pythonw', 'py'); Note = 'update to the newest patch of the same minor version' }
+    @{ Id = 'JAVA'; Name = 'Java runtime / JDK (standalone install)'; Match = '^(Eclipse Temurin|AdoptOpenJDK|OpenJDK|Amazon Corretto|Azul Zulu|Java\(TM\)|Java \d|Java SE)'; Policy = 'RemoveIfUnused'; MaxAge = 0; Procs = @('java', 'javaw'); ModKey = 'jvm'
+       Note = 'Java itself is not end-of-life, old builds are: when it is in use, update to the newest build of the same major version. A Java runtime bundled inside another product folder is not listed here; it is updated with that product' }
+    @{ Id = 'PYTHON'; Name = 'Python'; Match = '^Python \d\.\d+\.\d+ \((32|64)-bit\)$'; Policy = 'RemoveIfUnused'; MaxAge = 0; Procs = @('python', 'pythonw', 'py'); ModKey = 'python'; Note = 'when it is in use, update to the newest patch of the same minor version' }
+    @{ Id = 'EDGE'; Name = 'Microsoft Edge'; Match = '^Microsoft Edge$'; Policy = 'Update'; MaxAge = -1; Winget = 'Microsoft.Edge'; Procs = @('msedge'); Exe = @('%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe', '%ProgramFiles%\Microsoft\Edge\Application\msedge.exe'); Note = 'Edge updates itself; an old build means its updater is blocked or broken' }
+    @{ Id = 'PDFCREATOR'; Name = 'PDFCreator'; Match = '^PDFCreator'; Policy = 'Update'; MaxAge = 365; Winget = 'pdfforge.PDFCreator'; Procs = @('PDFCreator'); Exe = @('%ProgramFiles%\PDFCreator\PDFCreator.exe', '%ProgramFiles(x86)%\PDFCreator\PDFCreator.exe') }
+    @{ Id = 'PDFARCHITECT'; Name = 'PDF Architect'; Match = '^PDF Architect'; Policy = 'RemoveIfUnused'; MaxAge = 0; Procs = @('architect'); Note = 'bundled with PDFCreator; rarely used' }
+    @{ Id = 'POWERTOYS'; Name = 'Microsoft PowerToys'; Match = '^PowerToys'; Policy = 'Update'; MaxAge = 180; Winget = 'Microsoft.PowerToys'; Procs = @('PowerToys'); Exe = @('%ProgramFiles%\PowerToys\PowerToys.exe')
+       UserDirs = @('AppData\Local\PowerToys'); UserExe = 'PowerToys.exe' }
+    @{ Id = 'VSCODE'; Name = 'Visual Studio Code'; Match = '^Microsoft Visual Studio Code'; Policy = 'Update'; MaxAge = 120; Winget = 'Microsoft.VisualStudioCode'; Procs = @('Code'); Exe = @('%ProgramFiles%\Microsoft VS Code\Code.exe')
+       UserDirs = @('AppData\Local\Programs\Microsoft VS Code'); UserExe = 'Code.exe' }
+    @{ Id = 'GREENSHOT'; Name = 'Greenshot'; Match = '^Greenshot'; Policy = 'Update'; MaxAge = 730; Winget = 'Greenshot.Greenshot'; Procs = @('Greenshot'); Exe = @('%ProgramFiles%\Greenshot\Greenshot.exe') }
+    @{ Id = 'WIRESHARK'; Name = 'Wireshark'; Match = '^Wireshark'; Policy = 'RemoveIfUnused'; MaxAge = 365; Winget = 'WiresharkFoundation.Wireshark'; Procs = @('Wireshark', 'tshark', 'dumpcap'); SilentArgs = '/S'; Exe = @('%ProgramFiles%\Wireshark\Wireshark.exe') }
+    @{ Id = 'VMWARETOOLS'; Name = 'VMware Tools'; Match = '^VMware Tools$'; Policy = 'Update'; MaxAge = 540; Procs = @(); Exe = @('%ProgramFiles%\VMware\VMware Tools\vmtoolsd.exe'); Note = 'update from the hypervisor or the vendor installer' }
+    @{ Id = 'SQLSERVER-EOL'; Name = 'SQL Server past end of support'; Match = '^Microsoft SQL Server (2005|2008|2008 R2|2012|2014|2016)( \(64-bit\))?$'; Policy = 'Report'; MaxAge = 0; Procs = @(); Note = 'database engine past end of support: plan a migration; never removed by this script' }
+    @{ Id = 'OFFICE-EOL'; Name = 'Microsoft Office past end of support'; Match = '^Microsoft Office (Professional|Standard|Home|LTSC|ProPlus|Small Business).*\b(2007|2010|2013|2016|2019|2021)\b'; Policy = 'Report'; MaxAge = 0; Procs = @(); Note = 'perpetual Office past end of support: replace with a supported edition' }
     @{ Id = 'ADOBECC'; Name = 'Adobe Creative Cloud'; Match = '^Adobe Creative Cloud$'; Policy = 'Report'; MaxAge = 0; Procs = @('Creative Cloud'); Note = 'updates itself when a user signs in' }
     @{ Id = 'MFA-AGENT'; Name = 'Duo Authentication for Windows Logon'; Match = '^Duo (Authentication for Windows Logon|Security Authentication Proxy)'; Policy = 'Report'; MaxAge = 0; Procs = @(); Note = 'security agent: update from its own console / installer, test logon afterwards' }
-    @{ Id = 'REMOTEACCESS'; Name = 'Remote access tools'; Match = '^(Splashtop|TeamViewer|AnyDesk|LogMeIn|TightVNC|UltraVNC|RealVNC|VNC Server|ScreenConnect|ConnectWise Control|GoToAssist|GoTo Resolve|Chrome Remote Desktop|RustDesk|Radmin)'; Policy = 'Report'; MaxAge = 0; Procs = @(); Note = 'confirm each tool is sanctioned and current; remove the ones that are not' }
     @{ Id = 'OEMTOOLS'; Name = 'OEM utilities'; Match = '^(Dell SupportAssist|Dell Peripheral Manager|Dell Digital Delivery|Dell Optimizer|Alienware Command Center|HP Support Assistant|HP Wolf Security|HP Sure|Lenovo Vantage|Lenovo Welcome)'; Policy = 'Bloat'; MaxAge = 0; Procs = @(); Note = 'OEM helper with a history of privilege-escalation CVEs' }
     @{ Id = 'TRIALWARE'; Name = 'Preinstalled trialware'; Match = '^(McAfee|Norton (360|Security|Internet)|WildTangent|ExpressVPN|Dropbox Promotion|Booking\.com|Amazon Assistant|Amazon Alexa|Candy Crush|Spotify$)'; Policy = 'Bloat'; MaxAge = 0; Procs = @(); Note = 'factory-image software' }
 )
@@ -543,8 +558,11 @@ function Get-WatchProcessNames { @($AppCatalog | ForEach-Object { $_.Procs } | W
 
 # ---------------------------------------------------------------- usage sampler: aggregate state (one small JSON file per host)
 # Seen keys:  smb1in:<client>  smb1out:<server>  unsigned:<server>  tcp139:<ip>  nbt:<name>  mdnssvc:<service>  mdnsproc:<process>
-#             proc:<catalogued process>  net:<.NET major>|<process>  mod:<vc2013|sqlncli|...>|<process>
-$RuntimeModules = [ordered]@{ vc2005 = 'msvcr80.dll'; vc2008 = 'msvcr90.dll'; vc2010 = 'msvcr100.dll'; vc2012 = 'msvcr110.dll'; vc2013 = 'msvcr120.dll'; sqlncli = 'sqlncli1*.dll' }
+#             proc:<catalogued process>  net:<.NET major>|<process>  mod:<vc2013|sqlncli|ace|jvm|python>|<process>
+$RuntimeModules = [ordered]@{ vc2005 = 'msvcr80.dll'; vc2008 = 'msvcr90.dll'; vc2010 = 'msvcr100.dll'; vc2012 = 'msvcr110.dll'; vc2013 = 'msvcr120.dll'; sqlncli = 'sqlncli1*.dll'
+                               ace = 'acecore.dll'; jvm = 'jvm.dll'; python = 'python3*.dll' }
+# Office itself loads its own (current) copy of the Access engine; those processes say nothing about the old redistributable engine
+$OfficeProcesses = @('winword.exe', 'excel.exe', 'msaccess.exe', 'outlook.exe', 'powerpnt.exe', 'onenote.exe', 'mspub.exe', 'visio.exe', 'winproj.exe', 'lync.exe')
 function Get-UsageStateFile { Join-Path $ReportPath "UsageState_$($env:COMPUTERNAME).json" }
 function Read-UsageState {
     $st = @{ Version = 2; First = ''; Last = ''; Samples = 0; ModuleSamples = 0; Seen = @{} }
@@ -592,7 +610,7 @@ function Get-RuntimeObservations {
     foreach ($k in $RuntimeModules.Keys) {
         try {
             foreach ($line in @(& tasklist.exe /m $RuntimeModules[$k] /fo csv /nh 2>$null)) {
-                if ("$line" -match '^"([^"]+)","(\d+)"') { $keys += "mod:$k|$($Matches[1].ToLower())" }
+                if ("$line" -match '^"([^"]+)","(\d+)"') { $img = $Matches[1].ToLower(); if ($k -eq 'ace' -and $OfficeProcesses -contains $img) { continue }; $keys += "mod:$k|$img" }
             }
         } catch {}
     }
@@ -993,7 +1011,8 @@ function Get-SchannelHandshakes {
         $side = if ($m -match '(?i)\bserver handshake') { 'Inbound' } elseif ($m -match '(?i)\bclient handshake') { 'Outbound' }
                 elseif ($props.Count -ge 1 -and $props[0] -match '(?i)server') { 'Inbound' } elseif ($props.Count -ge 1 -and $props[0] -match '(?i)client') { 'Outbound' } else { 'Unknown' }
         $target = if ($m -match 'Target name:\s*([^\r\n]+)') { $Matches[1].Trim() } else { '' }
-        [pscustomobject]@{ Time = $e.TimeCreated; Side = $side; Protocol = $proto; Target = $target }
+        $cipher = -1; if ($m -match 'CipherSuite:\s*0x([0-9A-Fa-f]+)') { try { $cipher = [Convert]::ToInt32($Matches[1], 16) } catch {} }
+        [pscustomobject]@{ Time = $e.TimeCreated; Side = $side; Protocol = $proto; Target = $target; Cipher = $cipher }
     }
 }
 function Get-Smb1AuditEvents {
@@ -1602,8 +1621,8 @@ $Items += @{ Id = 'DOTNET'; Name = '.NET runtimes supported and current'; Tier =
 }
 function New-LegacyRuntimeItem {
     # VC++ 2005-2013 redistributables and SQL Native Client: unsupported runtimes that are only safe to remove when nothing loads them
-    param([string]$Id, [string]$Name, [string]$Match, [scriptblock]$KeyOf, [string]$What)
-    @{ Id = $Id; Name = $Name; Tier = { 3 }; DataDependent = $true; Match = $Match; KeyOf = $KeyOf; What = $What
+    param([string]$Id, [string]$Name, [string]$Match, [scriptblock]$KeyOf, [string]$What, [string]$DsnMatch)
+    @{ Id = $Id; Name = $Name; Tier = { 3 }; DataDependent = $true; Match = $Match; KeyOf = $KeyOf; What = $What; DsnMatch = $DsnMatch
        Check = {
            param($Item)
            $e = @(Find-Software -Match $Item.Match)
@@ -1616,14 +1635,14 @@ function New-LegacyRuntimeItem {
            $keys = @($e | ForEach-Object { & $Item.KeyOf $_ } | Where-Object { $_ } | Sort-Object -Unique)
            $hits = @(); foreach ($k in $keys) { foreach ($p in @(Get-SeenSuffixes "mod:$k|")) { $hits += "$k`:$p" } }
            $dsn = @()
-           if ($Item.Id -eq 'SQLNCLI') {
+           if ($Item.DsnMatch) {
                foreach ($rk in 'HKLM:\SOFTWARE\ODBC\ODBC.INI\ODBC Data Sources', 'HKLM:\SOFTWARE\WOW6432Node\ODBC\ODBC.INI\ODBC Data Sources') {
-                   try { $pp = Get-ItemProperty -LiteralPath $rk -ErrorAction Stop; foreach ($n in $pp.PSObject.Properties) { if ("$($n.Value)" -match 'Native Client') { $dsn += $n.Name } } } catch {}
+                   try { $pp = Get-ItemProperty -LiteralPath $rk -ErrorAction Stop; foreach ($n in $pp.PSObject.Properties) { if ("$($n.Value)" -match $Item.DsnMatch) { $dsn += $n.Name } } } catch {}
                }
            }
            $win = $Coverage.ModuleWindowDays
            $inUse = if ($e.Count -eq 0) { $false } else { Resolve-InUse ($hits.Count + $dsn.Count) $win }
-           @{ InUse = $inUse; Detail = "Processes seen with the runtime loaded (hourly check, usable window $(Show-Reg $win) d): $(Join-List $hits -Take 12).$(if ($Item.Id -eq 'SQLNCLI') { " System ODBC data sources using it: $(Join-List $dsn)." }) Caution: a program that is started less often than the audit window is not seen; removal is easy to undo by reinstalling the runtime."; WindowDays = $win }
+           @{ InUse = $inUse; Detail = "Processes seen with the runtime loaded (hourly check, usable window $(Show-Reg $win) d): $(Join-List $hits -Take 12).$(if ($Item.DsnMatch) { " System ODBC data sources that point at it: $(Join-List $dsn)." }) Caution: a program that is started less often than the audit window is not seen; removal is easy to undo by reinstalling the runtime."; WindowDays = $win }
        }
        Fix = {
            param($Item)
@@ -1636,7 +1655,9 @@ function New-LegacyRuntimeItem {
 $Items += New-LegacyRuntimeItem -Id 'VCREDIST' -Name 'Unsupported Visual C++ redistributables (2005-2013) removed' -What 'Visual C++ redistributable' `
     -Match '^Microsoft Visual C\+\+ (2005|2008|2010|2012|2013)\b.*Redistributable' -KeyOf { param($e) if ($e.Name -match 'C\+\+ (20\d\d)') { "vc$($Matches[1])" } }
 $Items += New-LegacyRuntimeItem -Id 'SQLNCLI' -Name 'Unsupported SQL Server Native Client removed' -What 'SQL Server Native Client' `
-    -Match '^Microsoft SQL Server (2005|2008( R2)?|2012) Native Client' -KeyOf { param($e) 'sqlncli' }
+    -Match '^Microsoft SQL Server (2005|2008( R2)?|2012) Native Client' -KeyOf { param($e) 'sqlncli' } -DsnMatch 'Native Client'
+$Items += New-LegacyRuntimeItem -Id 'ACCESSENGINE' -Name 'Unsupported Access Database Engine (2007 / 2010) removed' -What 'Access Database Engine' `
+    -Match '^Microsoft (Office )?Access database engine (2007|2010)' -KeyOf { param($e) 'ace' } -DsnMatch 'Microsoft (Access|Excel) Driver'
 
 # ---------------------------------------------------------------- applications from the catalogue
 function Get-AppState {
@@ -1662,6 +1683,7 @@ function Get-AppState {
     foreach ($n in $procs) { & $consider (Get-SeenLast "proc:$("$n".ToLower())") 'usage sampler' }
     if ($procs.Count) { & $consider (Get-PrefetchTime $procs) 'Prefetch' }
     if ($Cat.UseFiles) { & $consider (Get-NewestFileTime $Cat.UseFiles) 'profile data' }
+    if ($Cat.ModKey) { $seenAll = $Coverage.Samples.Seen; foreach ($k in @($seenAll.Keys | Where-Object { $_.StartsWith("mod:$($Cat.ModKey)|") })) { & $consider $seenAll[$k].Last "runtime loaded by $($k.Substring($k.IndexOf('|') + 1))" } }
     $installed = $exeCreated
     foreach ($e in $entries) { if ($e.InstallDate -is [datetime] -and ($null -eq $installed -or $e.InstallDate -lt $installed)) { $installed = $e.InstallDate } }
     $sampleWin = $Coverage.SampleWindowDays
@@ -1669,7 +1691,9 @@ function Get-AppState {
     if ($last -is [datetime]) { $idle = [int]((Get-Date) - $last).TotalDays; $unused = ($idle -ge $UnusedAppDays) }
     elseif ($procs.Count -gt 0 -and $installed -is [datetime] -and ((Get-Date) - $installed).TotalDays -ge $UnusedAppDays) {
         # no trace of use at all: conclusive on a workstation (Prefetch records every start) or after a full sampling period
-        if ((Test-PrefetchActive) -or ($null -ne $sampleWin -and $sampleWin -ge $UnusedAppDays)) { $unused = $true }
+        # a runtime can also be loaded inside another program without its own process ever starting: that needs the hourly runtime check
+        $modOk = (-not $Cat.ModKey) -or ($null -ne $Coverage.ModuleWindowDays -and $Coverage.ModuleWindowDays -ge $MinDataDays)
+        if ($modOk -and ((Test-PrefetchActive) -or ($null -ne $sampleWin -and $sampleWin -ge $UnusedAppDays))) { $unused = $true }
     }
     # --- per-user copies that stopped updating
     $copies = @()
@@ -1814,6 +1838,60 @@ if (-not $Role.IsServer) {
             $a += 'Store update scan requested'
             @{ Action = ($a -join '; '); Reboot = $false }
         }
+    }
+}
+
+# ---------------------------------------------------------------- 3DES cipher suites (Sweet32, CVE-2016-2183)
+$TripleDesSuites = @(0x000A, 0x0013, 0x0016, 0x001B, 0x008B, 0x008F, 0x0093, 0xC003, 0xC008, 0xC00D, 0xC012, 0xC017)
+$Items += @{ Id = 'SWEET32'; Name = '3DES cipher suites disabled (Sweet32)'; DataDependent = $true
+    Tier = { if ($Role.HasSQL -or $Role.HasIIS -or $Role.HasRDSHost -or $Role.HasExchange) { 3 } else { 2 } }
+    Check = {
+        $v = Get-RegValue "$SchannelKey\Ciphers\Triple DES 168" 'Enabled'
+        $defaultOff = ($Role.Build -ge 20348)      # Windows 11 / Server 2022 and later no longer offer 3DES suites by default
+        @{ Compliant = (($v -eq 0) -or ($null -eq $v -and $defaultOff)); Evidence = "Schannel cipher 'Triple DES 168' Enabled=$(Show-Reg $v); expected 0$(if ($null -eq $v) { if ($defaultOff) { ' (absent, and not offered by default on this build)' } else { ' (absent = 3DES suites are offered on this build)' } })" }
+    }
+    Usage = {
+        $allHs = @(Get-SchannelHandshakes -Days $LookbackDays)
+        $hs = @($allHs | Where-Object { $TripleDesSuites -contains $_.Cipher })
+        $win = if ($Coverage.SchannelLoggingOn -and $allHs.Count -gt 0) { $Coverage.SchannelWindowDays } else { $null }
+        $targets = Format-Top ($hs | Where-Object { $_.Target } | Group-Object Target) 8
+        @{ InUse = (Resolve-InUse $hs.Count $win)
+           Detail = "Handshakes that negotiated a 3DES suite last $LookbackDays d: $($hs.Count) of $($allHs.Count) logged (inbound $(@($hs | Where-Object { $_.Side -eq 'Inbound' }).Count), outbound to [$targets]); usable window $(Show-Reg $win) d. Only very old clients and devices (XP-era, old copiers, old Java) still need 3DES."
+           WindowDays = $win }
+    }
+    Fix = {
+        $r = Set-RegDword "$SchannelKey\Ciphers\Triple DES 168" 'Enabled' 0
+        $rb = ($r -notmatch '^\S+ already'); if ($rb) { $script:RebootRequired = $true }
+        @{ Action = $r; Reboot = $rb }
+    }
+}
+
+# ---------------------------------------------------------------- remote-access and RMM agents
+$RemoteToolPattern = '^(Splashtop|TeamViewer|AnyDesk|LogMeIn|GoToMyPC|GoTo Resolve|GoToAssist|TightVNC|UltraVNC|RealVNC|VNC Server|VNC Connect|ScreenConnect|ConnectWise (Control|Automate)|LabTech|Atera|NinjaRMM|NinjaOne|Kaseya|N-able|SolarWinds (RMM|MSP|Take Control)|Take Control|Syncro|Action1|Pulseway|Zoho Assist|BeyondTrust|Bomgar|DWAgent|DWService|RustDesk|Radmin|Chrome Remote Desktop|Remote Utilities|Supremo|Ammyy|DameWare|ISL (Light|AlwaysOn)|Datto RMM|CentraStage|Level( Agent)?$|Axeda|SimpleHelp|FixMe\.IT|Parsec|NoMachine|MSP360 (Connect|RMM)|ManageEngine (Endpoint|Desktop) Central|Automox|Tactical RMM|MeshCentral|Mesh Agent)'
+function Get-RemoteTools {
+    $rows = @()
+    foreach ($e in @(Find-Software -Match $RemoteToolPattern)) {
+        $ok = $false
+        foreach ($p in @($SanctionedRemoteTools)) { if ($p -and ($e.Name -like "*$p*" -or $e.Publisher -like "*$p*")) { $ok = $true } }
+        $rows += [pscustomobject]@{ Entry = $e; Name = $e.Name; Version = $e.Version; Publisher = $e.Publisher; Installed = $e.InstallDate; Sanctioned = $ok }
+    }
+    $rows
+}
+$Items += @{ Id = 'REMOTETOOLS'; Name = 'Only sanctioned remote-access / RMM tools installed'; Tier = { 2 }; DataDependent = $false; FixWhenInUse = $true; ReportOnly = (-not $SanctionedRemoteTools)
+    Check = {
+        $t = @(Get-RemoteTools)
+        if ($t.Count -eq 0) { return @{ Compliant = $true; Evidence = 'No remote-access or RMM tool found in the installed-software list.' } }
+        $list = (@($t | ForEach-Object { "$($_.Name) $($_.Version) [$(if ($_.Publisher) { $_.Publisher } else { 'publisher unknown' }), installed $(Format-Date $_.Installed)]$(if ($SanctionedRemoteTools) { if ($_.Sanctioned) { ' = sanctioned' } else { ' = NOT SANCTIONED' } })" }) -join '; ')
+        $bad = @($t | Where-Object { -not $_.Sanctioned })
+        $hint = if (-not $SanctionedRemoteTools) { ' Set -SanctionedRemoteTools (e.g. the names of your own RMM and remote-control products) to have everything else flagged.' } else { '' }
+        @{ Compliant = (-not $SanctionedRemoteTools -or $bad.Count -eq 0); Evidence = "Found: $list.$hint A product name cannot show whose account an agent reports to: two installs of the same product (yours and a client's or a former provider's) look identical here." }
+    }
+    Usage = { @{ InUse = $null; Detail = 'Remote sessions are not measured. Before removing a tool, confirm with the client that nobody (their staff, a software vendor, a former provider) still relies on it.'; WindowDays = $null } }
+    Fix = {
+        $bad = @(Get-RemoteTools | Where-Object { -not $_.Sanctioned })
+        if (-not $RemoveRemoteTools) { return @{ Action = "MANUAL: not sanctioned: $(Join-List @($bad | ForEach-Object { $_.Name })) - confirm ownership, then remove by hand or re-run with -RemoveRemoteTools"; Reboot = $false; Skipped = $true } }
+        $a = @(); foreach ($x in $bad) { $a += (Uninstall-SoftwareEntry $x.Entry) }
+        @{ Action = $(if ($a) { $a -join '; ' } else { 'nothing to change' }); Reboot = $false }
     }
 }
 

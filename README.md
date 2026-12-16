@@ -22,10 +22,10 @@ The three files are the same script (`Invoke-EndpointHardening.ps1`) with a diff
 
 | Group | Items | Remediation |
 |---|---|---|
-| `PROTOCOLS` | `LLMNR` `MDNS` `NBTNS` `NTLMV1` `PS2` `SMBSIGNING` `SMB1CLIENT` `SMB1SERVER` `TLS12` `TLS10` `TLS11` `WDIGEST` | Registry / feature changes |
+| `PROTOCOLS` | `LLMNR` `MDNS` `NBTNS` `NTLMV1` `PS2` `SMBSIGNING` `SMB1CLIENT` `SMB1SERVER` `TLS12` `TLS10` `TLS11` `SWEET32` (3DES ciphers) `WDIGEST` | Registry / feature changes |
 | `REGISTRY` | `WINVERIFYTRUST` (CVE-2013-3900), `SPECULATIVE` (Spectre v2, SSBD, MDS, MMIO stale data), `UNQUOTEDPATHS` | Registry changes |
-| `RUNTIMES` | `DOTNET` (end-of-life, superseded and outdated .NET runtimes), `VCREDIST` (Visual C++ 2005-2013), `SQLNCLI` (SQL Native Client 2005-2012) | Uninstall when nothing loads them; update supported .NET |
-| `APPS` | `APP-<ID>` for each catalogued application that is installed, `TEAMSCLASSIC`, `STOREAPPS` | Update (winget), uninstall when retired or unused |
+| `RUNTIMES` | `DOTNET` (end-of-life, superseded and outdated .NET runtimes), `VCREDIST` (Visual C++ 2005-2013), `SQLNCLI` (SQL Native Client 2005-2012), `ACCESSENGINE` (Access Database Engine 2007 / 2010) | Uninstall when nothing loads them; update supported .NET |
+| `APPS` | `APP-<ID>` for each catalogued application that is installed, `TEAMSCLASSIC`, `STOREAPPS`, `REMOTETOOLS` | Update (winget), uninstall when retired or unused |
 | `MANUAL` | `OSPATCH`, `FIRMWARE`, `EVENTLOGCRASHER` | Reported only |
 
 Not covered, by design: network devices (switches, printers, firewalls), Windows cumulative updates (leave them to
@@ -37,11 +37,11 @@ The catalogue lives near the top of the script (`$AppCatalog`). Each entry has a
 
 | Policy | Behaviour | Entries |
 |---|---|---|
-| `RemoveIfUnused` | Updated when outdated. Uninstalled when it has not been used for `-UnusedAppDays` (180), but only with `-RemoveUnusedApps`. | Chrome, Firefox, Zoom, Webex, Citrix Workspace, VLC, Snagit |
-| `Update` | Updated when outdated, never removed. | Acrobat / Reader, Git, WinSCP, PuTTY, FileZilla, 7-Zip, Notepad++, Zoom Outlook plugin, Dell Command Update |
+| `RemoveIfUnused` | Updated when outdated. Uninstalled when it has not been used for `-UnusedAppDays` (180), but only with `-RemoveUnusedApps`. | Chrome, Firefox, Zoom, Webex, Citrix Workspace, VLC, Snagit, Wireshark, PDF Architect, standalone Java, Python |
+| `Update` | Updated when outdated, never removed. | Edge, Acrobat / Reader, Git, WinSCP, PuTTY, FileZilla, 7-Zip, Notepad++, PDFCreator, PowerToys, VS Code, Greenshot, VMware Tools, Zoom Outlook plugin, Dell Command Update |
 | `RemoveAlways` | Retired product: uninstalled. | Skype |
 | `Bloat` | Reported; uninstalled only with `-RemoveBloat`. | OEM utilities, factory trialware |
-| `Report` | Reported only. | Java, Python, Adobe Creative Cloud, MFA agent, remote-access tools |
+| `Report` | Reported only. | Adobe Creative Cloud, MFA logon agent, SQL Server and Office editions past end of support |
 
 How "used" is decided (all local, no network): a running process, the usage sampler, Prefetch (workstations) and the
 write time of browser profile data. An application with no trace of use is only called unused on a workstation with
@@ -50,6 +50,18 @@ Prefetch active, or after the sampler has covered the whole `-UnusedAppDays` per
 How "outdated" is decided: the age of the installed binary against a per-application limit (`-StaleAppDays`, 60, for
 applications that release every few weeks). It is a heuristic, shown as "likely outdated". Updates go through winget;
 where winget is missing (most servers) the item is reported as `MANUAL`.
+
+Java and Python: the language is not end-of-life, old builds are. A standalone install is removed when neither its
+own process nor any program with the runtime loaded was seen for `-UnusedAppDays`; when it is in use it has to be
+updated by hand. A Java runtime that ships inside another product's folder is not a standalone install: it is
+updated with that product and is not touched here.
+
+### Remote-access and RMM agents (`REMOTETOOLS`)
+
+Lists every remote-control and RMM agent in the installed-software list. Without `SanctionedRemoteTools` it is
+information only. With it (name fragments, for example `Splashtop,Datto`), every other tool is flagged, and
+`-RemoveRemoteTools` uninstalls the flagged ones that have a silent uninstaller. A product name cannot show whose
+account an agent reports to, so two installs of the same product look identical: confirm ownership before removal.
 
 Per-user copies that stopped updating (for example an old Zoom in a rarely used admin profile) are removed with
 `-RemoveUnusedApps`; only the program folder is deleted, never the profile data.
@@ -73,7 +85,7 @@ Per-user copies that stopped updating (for example an old Zoom in a rarely used 
 | SMB1 access auditing (event 3000) | Which clients still connect with SMB1 | Negligible |
 | Logon success auditing (event 4624) | NTLMv1 / LM logons | Usually already on |
 | SMB signing audit events | Peers that cannot sign (Windows 11 24H2 / Server 2025 and later) | Negligible |
-| Usage sampler | NetBIOS sessions, SMB1 sessions and connections, unsigned SMB, mDNS, catalogued applications running, which processes load an end-of-life .NET / VC++ / SQL client runtime | A hidden scheduled task every 15 minutes at below-normal priority, about a second of CPU; the runtime check runs hourly. State is one small JSON file. |
+| Usage sampler | NetBIOS sessions, SMB1 sessions and connections, unsigned SMB, mDNS, catalogued applications running, which processes load an end-of-life .NET / VC++ / SQL client / Access engine runtime, Java or Python | A hidden scheduled task every 15 minutes at below-normal priority, about a second of CPU; the runtime check runs hourly. State is one small JSON file. |
 
 `-Mode DisableAudit` reverts all of it. `-AuditDays N` makes the audit switch itself off after N days.
 
@@ -114,8 +126,8 @@ control (same names as the parameters; booleans are the string `true`, lists are
 | Component | Useful variables |
 |---|---|
 | 1 Start audit | `OnlyDevice`, `SkipDevice`, `AuditDays`, `NoSampler`, `DattoUdf` |
-| 2 Report | `OnlyDevice`, `Include`, `LookbackDays`, `DattoUdf`, `UsageToStdErr`, `IgnoreSourceIPs` |
-| 3 Remediate | `MaxTier`, `Plan`, `Include`, `Exclude`, `OnlyDevice`, `SkipDevice`, `OnlyUser`, `RemoveUnusedApps`, `RemoveBloat`, `Force`, `MinDataDays` |
+| 2 Report | `OnlyDevice`, `Include`, `LookbackDays`, `DattoUdf`, `UsageToStdErr`, `IgnoreSourceIPs`, `SanctionedRemoteTools` |
+| 3 Remediate | `MaxTier`, `Plan`, `Include`, `Exclude`, `OnlyDevice`, `SkipDevice`, `OnlyUser`, `RemoveUnusedApps`, `RemoveBloat`, `SanctionedRemoteTools`, `RemoveRemoteTools`, `Force`, `MinDataDays` |
 
 Notes:
 
@@ -165,7 +177,7 @@ pwsh ./tests/Invoke-SmokeTests.ps1
 ```
 
 Runs the script under PowerShell 7 against a simulated Windows (in-memory registry, files, services, events,
-scheduled tasks) and checks 17 scenarios: audit, sampler, WhatIf, tiered and planned remediation, usage gates,
+scheduled tasks) and checks 23 scenarios: audit, sampler, WhatIf, tiered and planned remediation, usage gates,
 targeting, bad input and a Server 2016 domain controller. Nothing on the machine is changed. The simulation proves
 the control flow and the decisions; it cannot prove the behaviour of Windows itself, vendor uninstallers or winget.
 
@@ -173,7 +185,7 @@ the control flow and the decisions; it cannot prove the behaviour of Windows its
 
 * A GPO that sets one of these values wins on the next refresh. Mirror the setting in GPO or keep component 3 on a
   schedule.
-* Removing a Visual C++ runtime or SQL Native Client is only as safe as the audit window is long: a program that is
+* Removing a Visual C++ runtime, SQL Native Client or Access Database Engine is only as safe as the audit window is long: a program that is
   started less often than that is not seen. Both are tier 3 and easy to undo by reinstalling the runtime.
 * `SPECULATIVE` needs CPU microcode (BIOS) to take effect and costs some CPU on busy servers.
 * Scanners that read the registry want explicit values, so TLS 1.0 / 1.1 and WDigest are written explicitly even on
