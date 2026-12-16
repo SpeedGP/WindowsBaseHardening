@@ -435,6 +435,11 @@ function Uninstall-SoftwareEntry {
     Write-Log "CHANGE: uninstall $label ($file $argText)" 'Cyan'
     $rc = Invoke-ProcessWithTimeout $file $argText 1200
     $gone = -not (Test-Path -LiteralPath $Entry.KeyPath)
+    if (-not $gone -and $Entry.Scope -eq 'User' -and $file -notmatch '(?i)msiexec\.exe$' -and -not (Test-Path -LiteralPath $file)) {
+        # a per-user uninstaller run as SYSTEM removes the files but cannot reach the user's own registration: drop the orphaned entry
+        Remove-Item -LiteralPath $Entry.KeyPath -Recurse -Force -ErrorAction SilentlyContinue
+        $gone = -not (Test-Path -LiteralPath $Entry.KeyPath)
+    }
     $script:Software = $null
     if ("$rc" -in '3010', '1641') { $script:RebootRequired = $true }
     if ($gone -or "$rc" -in '0', '3010', '1641', '1605') { "$label removed (exit $rc)" } else { "$label uninstall FAILED (exit $rc)" }
@@ -523,10 +528,10 @@ $AppCatalog = @(
     @{ Id = 'ACROBAT'; Name = 'Adobe Acrobat / Reader'; Match = '^Adobe Acrobat( Reader)?( DC)?( \((32|64)-bit\))?( - .*)?$'; Policy = 'Update'; MaxAge = -1; Winget = 'Adobe.Acrobat.Reader.64-bit'; Procs = @('Acrobat', 'AcroRd32')
        Exe = @('%ProgramFiles%\Adobe\Acrobat DC\Acrobat\Acrobat.exe', '%ProgramFiles(x86)%\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe', '%ProgramFiles(x86)%\Adobe\Acrobat DC\Acrobat\Acrobat.exe') }
     @{ Id = 'GIT'; Name = 'Git for Windows'; Match = '^Git( version [\d.]+)?$'; Policy = 'Update'; MaxAge = 365; Winget = 'Git.Git'; Procs = @('git', 'git-bash'); Exe = @('%ProgramFiles%\Git\cmd\git.exe', '%ProgramFiles(x86)%\Git\cmd\git.exe') }
-    @{ Id = 'WINSCP'; Name = 'WinSCP'; Match = '^WinSCP'; Policy = 'Update'; MaxAge = 365; Winget = 'WinSCP.WinSCP'; Procs = @('WinSCP'); Exe = @('%ProgramFiles(x86)%\WinSCP\WinSCP.exe', '%ProgramFiles%\WinSCP\WinSCP.exe')
+    @{ Id = 'WINSCP'; Name = 'WinSCP'; Match = '^WinSCP'; Policy = 'RemoveIfUnused'; MaxAge = 365; Winget = 'WinSCP.WinSCP'; SilentArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; Procs = @('WinSCP'); Exe = @('%ProgramFiles(x86)%\WinSCP\WinSCP.exe', '%ProgramFiles%\WinSCP\WinSCP.exe')
        UserDirs = @('AppData\Local\Programs\WinSCP'); UserExe = 'WinSCP.exe' }
-    @{ Id = 'PUTTY'; Name = 'PuTTY'; Match = '^PuTTY release'; Policy = 'Update'; MaxAge = 540; Winget = 'PuTTY.PuTTY'; Procs = @('putty'); Exe = @('%ProgramFiles%\PuTTY\putty.exe', '%ProgramFiles(x86)%\PuTTY\putty.exe') }
-    @{ Id = 'FILEZILLA'; Name = 'FileZilla'; Match = '^FileZilla( Client)?( [\d.]+)?$'; Policy = 'Update'; MaxAge = 365; Winget = 'TimKosse.FileZilla.Client'; Procs = @('filezilla'); Exe = @('%ProgramFiles%\FileZilla FTP Client\filezilla.exe') }
+    @{ Id = 'PUTTY'; Name = 'PuTTY'; Match = '^PuTTY release'; Policy = 'RemoveIfUnused'; MaxAge = 540; Winget = 'PuTTY.PuTTY'; Procs = @('putty'); Exe = @('%ProgramFiles%\PuTTY\putty.exe', '%ProgramFiles(x86)%\PuTTY\putty.exe') }
+    @{ Id = 'FILEZILLA'; Name = 'FileZilla'; Match = '^FileZilla( Client)?( [\d.]+)?$'; Policy = 'RemoveIfUnused'; SilentArgs = '/S'; MaxAge = 365; Winget = 'TimKosse.FileZilla.Client'; Procs = @('filezilla'); Exe = @('%ProgramFiles%\FileZilla FTP Client\filezilla.exe') }
     @{ Id = '7ZIP'; Name = '7-Zip'; Match = '^7-Zip'; Policy = 'Update'; MaxAge = 730; Winget = '7zip.7zip'; Procs = @('7zFM', '7zG', '7z'); Exe = @('%ProgramFiles%\7-Zip\7z.exe', '%ProgramFiles(x86)%\7-Zip\7z.exe') }
     @{ Id = 'VLC'; Name = 'VLC media player'; Match = '^VLC media player'; Policy = 'RemoveIfUnused'; MaxAge = 540; Winget = 'VideoLAN.VLC'; Procs = @('vlc'); SilentArgs = '/S'; Exe = @('%ProgramFiles%\VideoLAN\VLC\vlc.exe', '%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe') }
     @{ Id = 'NOTEPADPP'; Name = 'Notepad++'; Match = '^Notepad\+\+'; Policy = 'Update'; MaxAge = 365; Winget = 'Notepad++.Notepad++'; Procs = @('notepad++'); Exe = @('%ProgramFiles%\Notepad++\notepad++.exe', '%ProgramFiles(x86)%\Notepad++\notepad++.exe') }
@@ -1286,7 +1291,7 @@ $Items = @(
            @{ Action = $f.Text; Reboot = [bool]$f.Reboot }
        }
     },
-    @{ Id = 'SMBSIGNING'; Name = 'SMB signing required (server + client)'; Tier = { if ($Role.IsServer -and -not $Role.IsDC) { 2 } else { 1 } }; DataDependent = $false
+    @{ Id = 'SMBSIGNING'; Name = 'SMB signing required (server + client)'; Tier = { if ($Role.IsServer -and -not $Role.IsDC) { 2 } else { 1 } }; DataDependent = $true
        Check = {
            $s = $null; $c = $null; $svcNote = ''
            try { $s = [bool](Get-SmbServerConfiguration -ErrorAction Stop).RequireSecuritySignature } catch { $svcNote = ' (Get-SmbServerConfiguration failed - Server service stopped?)' }
@@ -1307,7 +1312,8 @@ $Items = @(
            $auditClients = @($audit | Where-Object { $_.Side -eq 'client' } | ForEach-Object { $_.Peer } | Sort-Object -Unique)
            $auditServers = @($audit | Where-Object { $_.Side -eq 'server' } | ForEach-Object { $_.Peer } | Sort-Object -Unique)
            $allSmb1 = @(@($smb1) + @($S.Smb1Sessions) | Where-Object { "$_" -ne '' } | Sort-Object -Unique)
-           @{ InUse = (($allSmb1.Count -gt 0) -or ($audit.Count -gt 0))
+           # needs the audit window: SMB1 peers and (on builds that log them) peers that cannot sign only show up over time
+           @{ InUse = (Resolve-InUse ($allSmb1.Count + $audit.Count) $Coverage.SampleWindowDays)
               Detail = "Inbound sessions now: $($sess.Count) by dialect [$byDialect]. SMB1 clients seen (cannot be relied on to sign): $(Join-List $allSmb1). Outbound connections the sampler saw unsigned (servers to spot-check): $(Join-List $S.UnsignedOutbound -Take 10). SMB signing/encryption audit events last $LookbackDays d: $($audit.Count) (clients: $(Join-List $auditClients -Take 10); servers: $(Join-List $auditServers -Take 10)). Every SMB2+ client/server can sign; the real casualties are SMB1-only NAS/copiers. $(Get-SamplerText $S)"
               WindowDays = $Coverage.SampleWindowDays }
        }
@@ -1685,6 +1691,15 @@ function Get-AppState {
     if ($Cat.UseFiles) { & $consider (Get-NewestFileTime $Cat.UseFiles) 'profile data' }
     if ($Cat.ModKey) { $seenAll = $Coverage.Samples.Seen; foreach ($k in @($seenAll.Keys | Where-Object { $_.StartsWith("mod:$($Cat.ModKey)|") })) { & $consider $seenAll[$k].Last "runtime loaded by $($k.Substring($k.IndexOf('|') + 1))" } }
     $installed = $exeCreated
+    $newestCopy = $null
+    if ($Cat.UserDirs) {
+        foreach ($pr in @(Get-UserProfiles)) { foreach ($d in $Cat.UserDirs) {
+            $ux = Join-Path (Join-Path $pr.Path $d) "$($Cat.UserExe)"
+            if (Test-Path -LiteralPath $ux) { try { $ud = (Get-Item -LiteralPath $ux -ErrorAction Stop).LastWriteTime; if ($null -eq $newestCopy -or $ud -gt $newestCopy) { $newestCopy = $ud }; if ($null -eq $installed -or $ud -lt $installed) { $installed = $ud } } catch {} }
+        } }
+        # a per-user install only changes when its owner starts it (it updates itself on launch)
+        & $consider $newestCopy 'per-user copy last updated'
+    }
     foreach ($e in $entries) { if ($e.InstallDate -is [datetime] -and ($null -eq $installed -or $e.InstallDate -lt $installed)) { $installed = $e.InstallDate } }
     $sampleWin = $Coverage.SampleWindowDays
     $unused = $null; $idle = $null
@@ -1716,7 +1731,8 @@ function Get-AppIssues {
     if ($Cat.Policy -eq 'RemoveAlways' -and $State.Entries.Count) { $i += 'retired product, no supported version exists' }
     if ($State.Stale) { $i += "likely outdated (binary dated $(Format-Date $State.ExeDate), $([int]$State.AgeDays) d old; limit $($Cat.MaxAge) d)" }
     if ($Cat.Policy -eq 'RemoveIfUnused' -and $State.Unused -eq $true) { $i += "unused for $UnusedAppDays+ days ($(if ($State.LastUse) { "last use $(Format-Date $State.LastUse) via $($State.LastUseSource)" } else { "no trace of use since it was installed $(Format-Date $State.Installed)" }))" }
-    if ($State.StaleCopies.Count) { $i += "per-user copy not updated for $UnusedAppDays+ days in profile(s): $((@($State.StaleCopies | ForEach-Object { $_.Profile } | Sort-Object -Unique) -join ', '))" }
+    if ($State.StaleCopies.Count -and $Cat.Policy -notin 'RemoveIfUnused', 'RemoveAlways') { $i += "outdated per-user install in profile(s): $((@($State.StaleCopies | ForEach-Object { $_.Profile } | Sort-Object -Unique) -join ', ')) (update it in that user's session)" }
+    elseif ($State.StaleCopies.Count) { $i += "per-user copy not updated for $UnusedAppDays+ days in profile(s): $((@($State.StaleCopies | ForEach-Object { $_.Profile } | Sort-Object -Unique) -join ', '))" }
     if ($Cat.Policy -eq 'Bloat' -and $RemoveBloat -and $State.Entries.Count) { $i += 'OEM utility / trialware selected for removal (-RemoveBloat)' }
     $i
 }
@@ -1764,6 +1780,8 @@ foreach ($cat in $AppCatalog) {
             }
             foreach ($cp in @($s.StaleCopies)) {
                 if ($OnlyUser -and -not (Test-NameMatch $cp.Profile $OnlyUser)) { continue }
+                if ($c.Policy -notin 'RemoveIfUnused', 'RemoveAlways') { $a += "MANUAL: outdated per-user install in profile $($cp.Profile) - update it in that user's session"; continue }
+                if (-not (Test-Path -LiteralPath $cp.Dir)) { continue }
                 if (-not ($RemoveUnusedApps -and $script:ItemTier -ge 2)) { $a += "SKIPPED removal of the stale copy in profile $($cp.Profile): needs -RemoveUnusedApps and MaxTier 2 (or a plan entry)"; continue }
                 $dirPrefix = $cp.Dir.TrimEnd('\') + '\'
                 $busy = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $pp = ''; try { $pp = "$($_.Path)" } catch {}; $pp -and $pp.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase) })

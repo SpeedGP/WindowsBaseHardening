@@ -37,8 +37,8 @@ The catalogue lives near the top of the script (`$AppCatalog`). Each entry has a
 
 | Policy | Behaviour | Entries |
 |---|---|---|
-| `RemoveIfUnused` | Updated when outdated. Uninstalled when it has not been used for `-UnusedAppDays` (180), but only with `-RemoveUnusedApps`. | Chrome, Firefox, Zoom, Webex, Citrix Workspace, VLC, Snagit, Wireshark, PDF Architect, standalone Java, Python |
-| `Update` | Updated when outdated, never removed. | Edge, Acrobat / Reader, Git, WinSCP, PuTTY, FileZilla, 7-Zip, Notepad++, PDFCreator, PowerToys, VS Code, Greenshot, VMware Tools, Zoom Outlook plugin, Dell Command Update |
+| `RemoveIfUnused` | Updated when outdated. Uninstalled when it has not been used for `-UnusedAppDays` (180), but only with `-RemoveUnusedApps`. | Chrome, Firefox, Zoom, Webex, Citrix Workspace, VLC, Snagit, Wireshark, PDF Architect, WinSCP, PuTTY, FileZilla, standalone Java, Python |
+| `Update` | Updated when outdated, never removed. | Edge, Acrobat / Reader, Git, 7-Zip, Notepad++, PDFCreator, PowerToys, VS Code, Greenshot, VMware Tools, Zoom Outlook plugin, Dell Command Update |
 | `RemoveAlways` | Retired product: uninstalled. | Skype |
 | `Bloat` | Reported; uninstalled only with `-RemoveBloat`. | OEM utilities, factory trialware |
 | `Report` | Reported only. | Adobe Creative Cloud, MFA logon agent, SQL Server and Office editions past end of support |
@@ -94,6 +94,7 @@ Per-user copies that stopped updating (for example an old Zoom in a rarely used 
 * An item is skipped when its tier is above `MaxTier`, when usage was detected, or when a data-dependent item has
   less than `MinDataDays` of data. `-Force` (or `ITEM!` in a plan) overrides the usage and data gates.
 * An application that is running is never uninstalled.
+* `SMBSIGNING` waits for the audit window like the other data-dependent items, so peers that cannot sign have time to show up.
 * TLS 1.0 / 1.1 are not disabled while TLS 1.2 is disabled on the host.
 * An end-of-life .NET runtime that a process was seen loading is reported as `MANUAL` (update that application).
 * `-WhatIf` shows every change and writes nothing except the report.
@@ -177,7 +178,7 @@ pwsh ./tests/Invoke-SmokeTests.ps1
 ```
 
 Runs the script under PowerShell 7 against a simulated Windows (in-memory registry, files, services, events,
-scheduled tasks) and checks 23 scenarios: audit, sampler, WhatIf, tiered and planned remediation, usage gates,
+scheduled tasks) and checks 26 scenarios: audit, sampler, WhatIf, tiered and planned remediation, usage gates,
 targeting, bad input and a Server 2016 domain controller. Nothing on the machine is changed. The simulation proves
 the control flow and the decisions; it cannot prove the behaviour of Windows itself, vendor uninstallers or winget.
 
