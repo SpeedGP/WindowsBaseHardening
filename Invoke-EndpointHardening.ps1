@@ -561,23 +561,84 @@ $AppCatalog = @(
 foreach ($c in $AppCatalog) { if ($c.MaxAge -lt 0) { $c.MaxAge = $StaleAppDays } }
 function Get-WatchProcessNames { @($AppCatalog | ForEach-Object { $_.Procs } | Where-Object { $_ } | ForEach-Object { "$_".ToLower() } | Sort-Object -Unique) }
 
+# ---------------------------------------------------------------- event collectors shared by the sampler and the report
+function Get-NtlmV1Logons {
+    param([int]$Days, $Since)
+    $ms = if ($Since -is [datetime]) { [int64][math]::Ceiling(((Get-Date) - $Since).TotalMilliseconds) } else { [int64]$Days * 86400000 }
+    $xml = @"
+<QueryList><Query Id="0" Path="Security"><Select Path="Security">
+*[System[(EventID=4624) and TimeCreated[timediff(@SystemTime) &lt;= $ms]]]
+and *[EventData[Data[@Name='LmPackageName']='NTLM V1' or Data[@Name='LmPackageName']='LM']]
+</Select></Query></QueryList>
+"@
+    foreach ($e in (Get-EventsSafe -Xml $xml)) {
+        try {
+            $x = [xml]$e.ToXml(); $d = @{}
+            foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = $n.'#text' }
+            [pscustomobject]@{ Time = $e.TimeCreated; User = "$($d.TargetDomainName)\$($d.TargetUserName)"; Workstation = "$($d.WorkstationName)"; Ip = (Convert-IPv4Mapped "$($d.IpAddress)"); Package = "$($d.LmPackageName)"; LogonType = "$($d.LogonType)" }
+        } catch {}
+    }
+}
+function ConvertTo-TlsLabel {
+    # Schannel reports the protocol as text ("TLS 1.0") on most builds and as a number (769 = 0x0301) on some
+    param($Raw)
+    $s = "$Raw".Trim()
+    if ($s -match '\b(SSL|TLS) ?([0-9]\.[0-9])\b') { return "$($Matches[1]) $($Matches[2])" }
+    switch ($s) {
+        '2'   { return 'SSL 2.0' }
+        '768' { return 'SSL 3.0' }
+        '769' { return 'TLS 1.0' }
+        '770' { return 'TLS 1.1' }
+        '771' { return 'TLS 1.2' }
+        '772' { return 'TLS 1.3' }
+    }
+    if ($s) { "other($s)" } else { 'unknown' }
+}
+function Get-SchannelHandshakes {
+    param([int]$Days, $Since, [int]$Max = 20000)
+    $start = if ($Since -is [datetime]) { $Since } else { (Get-Date).AddDays(-$Days) }
+    $ev = Get-EventsSafe -Hash @{ LogName = 'System'; ProviderName = 'Schannel'; Id = 36880; StartTime = $start } -Max $Max
+    foreach ($e in $ev) {
+        $m = "$($e.Message)"
+        $props = @($e.Properties | ForEach-Object { "$($_.Value)" })
+        $proto = ConvertTo-TlsLabel $m                                   # protocol names are not localised, labels are
+        if ($proto -eq 'unknown' -and $props.Count -ge 2) { $proto = ConvertTo-TlsLabel $props[1] }
+        $side = if ($m -match '(?i)\bserver handshake') { 'Inbound' } elseif ($m -match '(?i)\bclient handshake') { 'Outbound' }
+                elseif ($props.Count -ge 1 -and $props[0] -match '(?i)server') { 'Inbound' } elseif ($props.Count -ge 1 -and $props[0] -match '(?i)client') { 'Outbound' } else { 'Unknown' }
+        $target = if ($m -match 'Target name:\s*([^\r\n]+)') { $Matches[1].Trim() } else { '' }
+        $cipher = -1; if ($m -match 'CipherSuite:\s*0x([0-9A-Fa-f]+)') { try { $cipher = [Convert]::ToInt32($Matches[1], 16) } catch {} }
+        [pscustomobject]@{ Time = $e.TimeCreated; Side = $side; Protocol = $proto; Target = $target; Cipher = $cipher }
+    }
+}
+$TripleDesSuites = @(0x000A, 0x0013, 0x0016, 0x001B, 0x008B, 0x008F, 0x0093, 0xC003, 0xC008, 0xC00D, 0xC012, 0xC017)
+function Get-HandshakesCached {
+    # the report reads the newest 20000 handshake events once and reuses them for TLS10, TLS11 and SWEET32
+    if ($null -eq $script:HsCache) { $script:HsCache = @(Get-SchannelHandshakes -Days $LookbackDays) }
+    $script:HsCache
+}
+function Get-MaxDays { param($A, $B) if ($null -eq $A) { return $B }; if ($null -eq $B) { return $A }; [math]::Max([double]$A, [double]$B) }
+
 # ---------------------------------------------------------------- usage sampler: aggregate state (one small JSON file per host)
 # Seen keys:  smb1in:<client>  smb1out:<server>  unsigned:<server>  tcp139:<ip>  nbt:<name>  mdnssvc:<service>  mdnsproc:<process>
 #             proc:<catalogued process>  net:<.NET major>|<process>  mod:<vc2013|sqlncli|ace|jvm|python>|<process>
+#             tls:<protocol>|<side>  tlsold:<SSL/TLS 1.0/1.1>|<side>|<target>  3des:<side>|<target>  ntlmv1:<user>|<workstation>/<ip>
+# Busy machines overwrite their event logs within hours or days, so the sampler copies the few events that matter into the state
+# on every run (EventMark = how far it has read; TlsFirst / NtlmFirst = since when).
 $RuntimeModules = [ordered]@{ vc2005 = 'msvcr80.dll'; vc2008 = 'msvcr90.dll'; vc2010 = 'msvcr100.dll'; vc2012 = 'msvcr110.dll'; vc2013 = 'msvcr120.dll'; sqlncli = 'sqlncli1*.dll'
                                ace = 'acecore.dll'; jvm = 'jvm.dll'; python = 'python3*.dll' }
 # Office itself loads its own (current) copy of the Access engine; those processes say nothing about the old redistributable engine
 $OfficeProcesses = @('winword.exe', 'excel.exe', 'msaccess.exe', 'outlook.exe', 'powerpnt.exe', 'onenote.exe', 'mspub.exe', 'visio.exe', 'winproj.exe', 'lync.exe')
 function Get-UsageStateFile { Join-Path $ReportPath "UsageState_$($env:COMPUTERNAME).json" }
 function Read-UsageState {
-    $st = @{ Version = 2; First = ''; Last = ''; Samples = 0; ModuleSamples = 0; Seen = @{} }
+    $st = @{ Version = 2; First = ''; Last = ''; Samples = 0; ModuleSamples = 0; TlsFirst = ''; NtlmFirst = ''; EventMark = ''; Seen = @{} }
     $f = Get-UsageStateFile
     if (Test-Path -LiteralPath $f) {
         try {
             $j = Get-Content -LiteralPath $f -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             $st.First = "$($j.First)"; $st.Last = "$($j.Last)"; $st.Samples = [int]$j.Samples; $st.ModuleSamples = [int]$j.ModuleSamples
+            $st.TlsFirst = "$($j.TlsFirst)"; $st.NtlmFirst = "$($j.NtlmFirst)"; $st.EventMark = "$($j.EventMark)"
             if ($j.Seen) { foreach ($p in $j.Seen.PSObject.Properties) { $st.Seen[$p.Name] = @{ F = "$($p.Value.F)"; L = "$($p.Value.L)"; N = [int]$p.Value.N } } }
-        } catch { $st = @{ Version = 2; First = ''; Last = ''; Samples = 0; ModuleSamples = 0; Seen = @{} } }
+        } catch { $st = @{ Version = 2; First = ''; Last = ''; Samples = 0; ModuleSamples = 0; TlsFirst = ''; NtlmFirst = ''; EventMark = ''; Seen = @{} } }
     }
     $st
 }
@@ -671,9 +732,28 @@ if ($Mode -eq 'Sample') {
         $every = [Math]::Max(1, [int][Math]::Round(60 / $SampleMinutes))     # runtime (module) check about once an hour
         $withModules = (($st.Samples % $every) -eq 0)
         $now = (Get-Date).ToString('yyyyMMddHHmmss')
-        foreach ($k in @(Get-UsageObservations -WithModules $withModules)) {
-            if ($st.Seen.ContainsKey($k)) { $st.Seen[$k].L = $now; $st.Seen[$k].N = [int]$st.Seen[$k].N + 1 }
-            elseif ($st.Seen.Count -lt 3000) { $st.Seen[$k] = @{ F = $now; L = $now; N = 1 } }
+        $counts = @{}
+        foreach ($k in @(Get-UsageObservations -WithModules $withModules)) { $counts[$k] = 1 }
+        # events since the previous run (at most 3 days back after a long power-off)
+        $nowT = Get-Date; $mark = ConvertFrom-Stamp "$($st.EventMark)"
+        $since = if ($mark -is [datetime] -and ($nowT - $mark).TotalDays -lt 3 -and $mark -lt $nowT) { $mark } else { $nowT.AddMinutes(-($SampleMinutes + 5)) }
+        if ([bool]((Get-RegValue $SchannelKey 'EventLogging') -band 4)) {
+            foreach ($h in @(Get-SchannelHandshakes -Since $since -Max 5000)) {
+                $k = "tls:$($h.Protocol)|$($h.Side)"; $counts[$k] = 1 + [int]$counts[$k]
+                if ($h.Protocol -in 'TLS 1.0', 'TLS 1.1', 'SSL 3.0', 'SSL 2.0') { $k = "tlsold:$($h.Protocol)|$($h.Side)|$($h.Target)"; $counts[$k] = 1 + [int]$counts[$k] }
+                if ($TripleDesSuites -contains $h.Cipher) { $k = "3des:$($h.Side)|$($h.Target)"; $counts[$k] = 1 + [int]$counts[$k] }
+            }
+            if (-not $st.TlsFirst) { $st.TlsFirst = $now }
+        }
+        foreach ($l in @(Get-NtlmV1Logons -Since $since)) {
+            if ($l.User -match 'ANONYMOUS LOGON$') { continue }
+            $k = "ntlmv1:$($l.User)|$($l.Workstation)/$($l.Ip)"; $counts[$k] = 1 + [int]$counts[$k]
+        }
+        if (-not $st.NtlmFirst) { $st.NtlmFirst = $now }
+        $st.EventMark = $now
+        foreach ($k in @($counts.Keys)) {
+            if ($st.Seen.ContainsKey($k)) { $st.Seen[$k].L = $now; $st.Seen[$k].N = [int]$st.Seen[$k].N + [int]$counts[$k] }
+            elseif ($st.Seen.Count -lt 3000) { $st.Seen[$k] = @{ F = $now; L = $now; N = [int]$counts[$k] } }
         }
         if (-not $st.First) { $st.First = $now }
         $st.Last = $now; $st.Samples = [int]$st.Samples + 1
@@ -816,9 +896,11 @@ function Get-SampleSummary {
         $from = if ($first -gt $cut) { $first } else { $cut }
         $window = [math]::Max(0, [math]::Round(($last - $from).TotalDays, 1))     # part of the sampled period that lies inside the lookback
     }
+    $evWin = { param($stamp) $f = ConvertFrom-Stamp "$stamp"; if ($f -is [datetime] -and $last -is [datetime]) { $from = if ($f -gt $cut) { $f } else { $cut }; [math]::Max(0, [math]::Round(($last - $from).TotalDays, 1)) } else { $null } }
     $o = [ordered]@{ File = (Get-UsageStateFile); Count = [int]$st.Samples; ModuleSamples = [int]$st.ModuleSamples; First = $first; Last = $last; Days = $days; WindowDays = $window; Seen = $seen }
     $recent = { param($prefix) @($seen.Keys | Where-Object { $_.StartsWith($prefix) -and $seen[$_].Last -is [datetime] -and $seen[$_].Last -ge $cut } | ForEach-Object { $_.Substring($prefix.Length) } | Sort-Object -Unique) }
     $o.Smb1Sessions = @(& $recent 'smb1in:'); $o.Smb1Outbound = @(& $recent 'smb1out:'); $o.UnsignedOutbound = @(& $recent 'unsigned:'); $o.Tcp139Remote = @(& $recent 'tcp139:')
+    $o.TlsWindowDays = (& $evWin $st.TlsFirst); $o.NtlmWindowDays = (& $evWin $st.NtlmFirst)
     $o.NbtCacheNames = @(& $recent 'nbt:'); $o.Mdns5353Procs = @(& $recent 'mdnsproc:'); $o.MdnsServices = @(& $recent 'mdnssvc:')
     [pscustomobject]$o
 }
@@ -855,9 +937,20 @@ function Get-AuditCoverage {
     $c.Samples             = Get-SampleSummary
     $c.SamplerTaskPresent  = [bool](Get-ScheduledTask -TaskName $script:SamplerTaskName -ErrorAction SilentlyContinue)
     $c.SampleWindowDays    = $(if ($c.Samples.Count -gt 0) { $c.Samples.WindowDays } else { $null })
+    $c.TlsSampleWindowDays  = $c.Samples.TlsWindowDays
+    $c.NtlmSampleWindowDays = $c.Samples.NtlmWindowDays
     # the runtime (module) check runs about hourly, so it needs its own minimum before "never seen loaded" means anything
     $c.ModuleWindowDays    = $(if ($c.Samples.ModuleSamples -ge 24) { $c.SampleWindowDays } else { $null })
     [pscustomobject]$c
+}
+function Get-TlsWindowDays {
+    # Days of TLS handshake history that can be trusted: what the fetched log events really span (the newest 20000 can be
+    # less than two days on a busy machine), or what the sampler has recorded, whichever is longer.
+    param($Handshakes)
+    $logWin = $null
+    $h = @($Handshakes)
+    if ($h.Count -gt 0) { $logWin = Get-WindowDays (($h | Sort-Object Time | Select-Object -First 1).Time) }
+    Get-MaxDays $logWin $Coverage.TlsSampleWindowDays
 }
 function Write-CoverageReport {
     param($C)
@@ -869,6 +962,7 @@ function Write-CoverageReport {
     Write-Log "  Security 4624 logons (NTLMV1): $(if ($C.Security4624Oldest) { "oldest $(& $fmt $C.Security4624Oldest) -> $($C.SecurityWindowDays) d usable" } else { 'NO 4624 events (Logon success auditing off?)' })"
     Write-Log "  SMB1 access audit (SMB1SERVER): $(if ($C.Smb1AuditOn) { "ON$(if ($C.Smb1AuditSince) { ", since $(& $fmt $C.Smb1AuditSince) -> $($C.Smb1WindowDays) d usable" } else { ' (start time unknown - run EnableAudit once to stamp it)' })" } else { 'OFF' })"
     Write-Log "  $(Get-SamplerText $C.Samples); runtime checks: $($C.Samples.ModuleSamples); task present: $($C.SamplerTaskPresent)"
+    Write-Log "  sampler event record: TLS handshakes $(Show-Reg $C.TlsSampleWindowDays) d, NTLMv1 logons $(Show-Reg $C.NtlmSampleWindowDays) d$(if ($C.Samples.Count -gt 0 -and $null -eq $C.NtlmSampleWindowDays) { ' - the sampler on this device predates event recording: run Start Audit again' })"
     Write-Log "  PowerShell log (PS2): $(if ($C.PSLogOldest) { "oldest $(& $fmt $C.PSLogOldest) -> $($C.PSWindowDays) d" } else { 'no events' })"
 }
 
@@ -973,53 +1067,6 @@ function Disable-AuditSources {
 }
 
 # ---------------------------------------------------------------- data collectors
-function Get-NtlmV1Logons {
-    param([int]$Days)
-    $ms = [int64]$Days * 86400000
-    $xml = @"
-<QueryList><Query Id="0" Path="Security"><Select Path="Security">
-*[System[(EventID=4624) and TimeCreated[timediff(@SystemTime) &lt;= $ms]]]
-and *[EventData[Data[@Name='LmPackageName']='NTLM V1' or Data[@Name='LmPackageName']='LM']]
-</Select></Query></QueryList>
-"@
-    foreach ($e in (Get-EventsSafe -Xml $xml)) {
-        try {
-            $x = [xml]$e.ToXml(); $d = @{}
-            foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = $n.'#text' }
-            [pscustomobject]@{ Time = $e.TimeCreated; User = "$($d.TargetDomainName)\$($d.TargetUserName)"; Workstation = "$($d.WorkstationName)"; Ip = (Convert-IPv4Mapped "$($d.IpAddress)"); Package = "$($d.LmPackageName)"; LogonType = "$($d.LogonType)" }
-        } catch {}
-    }
-}
-function ConvertTo-TlsLabel {
-    # Schannel reports the protocol as text ("TLS 1.0") on most builds and as a number (769 = 0x0301) on some
-    param($Raw)
-    $s = "$Raw".Trim()
-    if ($s -match '\b(SSL|TLS) ?([0-9]\.[0-9])\b') { return "$($Matches[1]) $($Matches[2])" }
-    switch ($s) {
-        '2'   { return 'SSL 2.0' }
-        '768' { return 'SSL 3.0' }
-        '769' { return 'TLS 1.0' }
-        '770' { return 'TLS 1.1' }
-        '771' { return 'TLS 1.2' }
-        '772' { return 'TLS 1.3' }
-    }
-    if ($s) { "other($s)" } else { 'unknown' }
-}
-function Get-SchannelHandshakes {
-    param([int]$Days)
-    $ev = Get-EventsSafe -Hash @{ LogName = 'System'; ProviderName = 'Schannel'; Id = 36880; StartTime = (Get-Date).AddDays(-$Days) }
-    foreach ($e in $ev) {
-        $m = "$($e.Message)"
-        $props = @($e.Properties | ForEach-Object { "$($_.Value)" })
-        $proto = ConvertTo-TlsLabel $m                                   # protocol names are not localised, labels are
-        if ($proto -eq 'unknown' -and $props.Count -ge 2) { $proto = ConvertTo-TlsLabel $props[1] }
-        $side = if ($m -match '(?i)\bserver handshake') { 'Inbound' } elseif ($m -match '(?i)\bclient handshake') { 'Outbound' }
-                elseif ($props.Count -ge 1 -and $props[0] -match '(?i)server') { 'Inbound' } elseif ($props.Count -ge 1 -and $props[0] -match '(?i)client') { 'Outbound' } else { 'Unknown' }
-        $target = if ($m -match 'Target name:\s*([^\r\n]+)') { $Matches[1].Trim() } else { '' }
-        $cipher = -1; if ($m -match 'CipherSuite:\s*0x([0-9A-Fa-f]+)') { try { $cipher = [Convert]::ToInt32($Matches[1], 16) } catch {} }
-        [pscustomobject]@{ Time = $e.TimeCreated; Side = $side; Protocol = $proto; Target = $target; Cipher = $cipher }
-    }
-}
 function Get-Smb1AuditEvents {
     param([int]$Days)
     $ev = Get-EventsSafe -Hash @{ LogName = 'Microsoft-Windows-SMBServer/Audit'; Id = 3000; StartTime = (Get-Date).AddDays(-$Days) }
@@ -1260,9 +1307,11 @@ $Items = @(
            $lvl = Get-RegValue $LsaKey 'LmCompatibilityLevel'
            $outbound = if ($null -ne $lvl -and $lvl -le 2) { " WARNING: this host is configured to SEND NTLMv1 (level $lvl) - every non-Kerberos authentication it makes is NTLMv1." } else { '' }
            $scope = if ($Role.IsDC) { 'DC view: 4624 here covers logons AT the DC only; NTLM to member servers is logged on those servers - audit every file/app server too.' } else { 'Inbound to this host only.' }
-           $win = $Coverage.SecurityWindowDays
-           @{ InUse = (Resolve-InUse $hits.Count $win)
-              Detail = "Inbound NTLMv1/LM logons (4624) last $LookbackDays d: $($hits.Count)$(if ($anon) { " (+$($anon.Count) ANONYMOUS null-session logons ignored)" }). Sources: $(if ($srcs) { $srcs } else { 'none' }). Accounts: $(if ($users) { $users } else { 'none' }). Security log covers $(Show-Reg $win) d. $scope$outbound"
+           # the Security log often reaches back less than a day, so the sampler keeps its own record of NTLMv1 logons
+           $sampled = @(Get-SeenSuffixes 'ntlmv1:' | Where-Object { -not (Test-IgnoredSource (($_ -split '/')[-1])) })
+           $win = Get-MaxDays $Coverage.SecurityWindowDays $Coverage.NtlmSampleWindowDays
+           @{ InUse = (Resolve-InUse ($hits.Count + $sampled.Count) $win)
+              Detail = "Inbound NTLMv1/LM logons (4624) still in the Security log: $($hits.Count)$(if ($anon) { " (+$($anon.Count) ANONYMOUS null-session logons ignored)" }). Sources: $(if ($srcs) { $srcs } else { 'none' }). Accounts: $(if ($users) { $users } else { 'none' }). Recorded by the sampler: $(Join-List $sampled -Take 8). The Security log reaches back $(Show-Reg $Coverage.SecurityWindowDays) d; the sampler has recorded logons for $(Show-Reg $Coverage.NtlmSampleWindowDays) d. $scope$outbound"
               WindowDays = $win }
        }
        Fix = {
@@ -1439,8 +1488,9 @@ foreach ($ver in '1.0', '1.1') {
         }
         Usage = {
             param($Item)
-            $allHs = @(Get-SchannelHandshakes -Days $LookbackDays)
+            $allHs = @(Get-HandshakesCached)
             $hs = @($allHs | Where-Object { $_.Protocol -eq "TLS $($Item.Ver)" })
+            $sampled = @(Get-SeenSuffixes "tlsold:TLS $($Item.Ver)|")
             $inb = @($hs | Where-Object { $_.Side -eq 'Inbound' }); $outb = @($hs | Where-Object { $_.Side -eq 'Outbound' }); $unk = @($hs | Where-Object { $_.Side -eq 'Unknown' })
             $targets = Format-Top ($outb | Where-Object { $_.Target } | Group-Object Target) 8
             $byProto = Format-Top ($allHs | Group-Object Protocol) 6
@@ -1448,12 +1498,12 @@ foreach ($ver in '1.0', '1.1') {
             if (Get-DotNetStrongCrypto) { $warn += '.NET strong-crypto values not set (TLS12 item fixes this)' }
             foreach ($w in $Workloads) { $warn += "$w present" }
             $logOn = $Coverage.SchannelLoggingOn
-            $win = if ($logOn -and $allHs.Count -gt 0) { $Coverage.SchannelWindowDays } else { $null }
+            $win = if ($logOn) { Get-TlsWindowDays $allHs } else { $null }
             $logState = if (-not $logOn) { 'OFF - run -Mode EnableAudit and reboot to collect' }
                         elseif ($allHs.Count -eq 0) { 'ON but no 36880 events in the lookback (reboot pending, or just enabled) - NO DATA' }
-                        else { "ON, $($allHs.Count)$(if ($allHs.Count -ge 20000) { '+' }) handshakes in $LookbackDays d [$byProto], usable window $(Show-Reg $win) d" }
-            @{ InUse = (Resolve-InUse $hs.Count $win)
-               Detail = "Schannel logging $logState. TLS $($Item.Ver) handshakes: inbound $($inb.Count), outbound $($outb.Count) to [$targets]$(if ($unk.Count) { ", direction unknown $($unk.Count)" }). Cautions: $(if ($warn) { $warn -join '; ' } else { 'none' }). Classic breakers: SQL <2016 or unpatched clients, old RDP clients, legacy LDAPS/web apps, old .NET apps, printers/scanners doing SMTP-TLS, out-of-support management consoles."
+                        else { "ON, newest $($allHs.Count) handshakes in the log [$byProto], usable window $(Show-Reg $win) d (sampler record: $(Show-Reg $Coverage.TlsSampleWindowDays) d)" }
+            @{ InUse = (Resolve-InUse ($hs.Count + $sampled.Count) $win)
+               Detail = "Schannel logging $logState. TLS $($Item.Ver) handshakes: inbound $($inb.Count), outbound $($outb.Count) to [$targets]$(if ($unk.Count) { ", direction unknown $($unk.Count)" }); recorded by the sampler: $(Join-List $sampled -Take 8). Cautions: $(if ($warn) { $warn -join '; ' } else { 'none' }). Classic breakers: SQL <2016 or unpatched clients, old RDP clients, legacy LDAPS/web apps, old .NET apps, printers/scanners doing SMTP-TLS, out-of-support management consoles."
                WindowDays = $win }
         }
         Fix = {
@@ -1860,7 +1910,6 @@ if (-not $Role.IsServer) {
 }
 
 # ---------------------------------------------------------------- 3DES cipher suites (Sweet32, CVE-2016-2183)
-$TripleDesSuites = @(0x000A, 0x0013, 0x0016, 0x001B, 0x008B, 0x008F, 0x0093, 0xC003, 0xC008, 0xC00D, 0xC012, 0xC017)
 $Items += @{ Id = 'SWEET32'; Name = '3DES cipher suites disabled (Sweet32)'; DataDependent = $true
     Tier = { if ($Role.HasSQL -or $Role.HasIIS -or $Role.HasRDSHost -or $Role.HasExchange) { 3 } else { 2 } }
     Check = {
@@ -1869,12 +1918,13 @@ $Items += @{ Id = 'SWEET32'; Name = '3DES cipher suites disabled (Sweet32)'; Dat
         @{ Compliant = (($v -eq 0) -or ($null -eq $v -and $defaultOff)); Evidence = "Schannel cipher 'Triple DES 168' Enabled=$(Show-Reg $v); expected 0$(if ($null -eq $v) { if ($defaultOff) { ' (absent, and not offered by default on this build)' } else { ' (absent = 3DES suites are offered on this build)' } })" }
     }
     Usage = {
-        $allHs = @(Get-SchannelHandshakes -Days $LookbackDays)
+        $allHs = @(Get-HandshakesCached)
         $hs = @($allHs | Where-Object { $TripleDesSuites -contains $_.Cipher })
-        $win = if ($Coverage.SchannelLoggingOn -and $allHs.Count -gt 0) { $Coverage.SchannelWindowDays } else { $null }
+        $sampled = @(Get-SeenSuffixes '3des:')
+        $win = if ($Coverage.SchannelLoggingOn) { Get-TlsWindowDays $allHs } else { $null }
         $targets = Format-Top ($hs | Where-Object { $_.Target } | Group-Object Target) 8
-        @{ InUse = (Resolve-InUse $hs.Count $win)
-           Detail = "Handshakes that negotiated a 3DES suite last $LookbackDays d: $($hs.Count) of $($allHs.Count) logged (inbound $(@($hs | Where-Object { $_.Side -eq 'Inbound' }).Count), outbound to [$targets]); usable window $(Show-Reg $win) d. Only very old clients and devices (XP-era, old copiers, old Java) still need 3DES."
+        @{ InUse = (Resolve-InUse ($hs.Count + $sampled.Count) $win)
+           Detail = "Handshakes that negotiated a 3DES suite: $($hs.Count) of the newest $($allHs.Count) in the log (inbound $(@($hs | Where-Object { $_.Side -eq 'Inbound' }).Count), outbound to [$targets]); recorded by the sampler: $(Join-List $sampled -Take 8); usable window $(Show-Reg $win) d. Only very old clients and devices (XP-era, old copiers, old Java) still need 3DES."
            WindowDays = $win }
     }
     Fix = {

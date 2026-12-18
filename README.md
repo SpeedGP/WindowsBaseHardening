@@ -87,6 +87,10 @@ Per-user copies that stopped updating (for example an old Zoom in a rarely used 
 | SMB signing audit events | Peers that cannot sign (Windows 11 24H2 / Server 2025 and later) | Negligible |
 | Usage sampler | NetBIOS sessions, SMB1 sessions and connections, unsigned SMB, mDNS, catalogued applications running, which processes load an end-of-life .NET / VC++ / SQL client / Access engine runtime, Java or Python | A hidden scheduled task every 15 minutes at below-normal priority, about a second of CPU; the runtime check runs hourly. State is one small JSON file. |
 
+Event logs on a busy machine wrap quickly (a workstation can write 10,000 TLS handshake events a day and keep less than a
+day of logons), so the sampler copies what matters out of them on every run: old-protocol and 3DES handshakes and NTLMv1
+logons are counted in the usage state and survive the log wrapping. The report shows both windows.
+
 `-Mode DisableAudit` reverts all of it. `-AuditDays N` makes the audit switch itself off after N days.
 
 ### Remediation safety rules
@@ -178,7 +182,7 @@ pwsh ./tests/Invoke-SmokeTests.ps1
 ```
 
 Runs the script under PowerShell 7 against a simulated Windows (in-memory registry, files, services, events,
-scheduled tasks) and checks 26 scenarios: audit, sampler, WhatIf, tiered and planned remediation, usage gates,
+scheduled tasks) and checks 28 scenarios: audit, sampler, WhatIf, tiered and planned remediation, usage gates,
 targeting, bad input and a Server 2016 domain controller. Nothing on the machine is changed. The simulation proves
 the control flow and the decisions; it cannot prove the behaviour of Windows itself, vendor uninstallers or winget.
 
